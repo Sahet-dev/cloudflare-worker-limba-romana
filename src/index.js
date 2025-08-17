@@ -1,69 +1,75 @@
-// export default {
-// 	async fetch(request, env, ctx) {
-// 		const url = new URL(request.url);
-//
-// 		// Normalize path
-// 		const objectPath = url.pathname.replace(/^\/+/, '').replace(/\/{2,}/g, '/');
-// 		console.log("Looking for objectPath:", objectPath);
-//
-// 		// Try to fetch from R2 directly using binding
-// 		const object = await env.R2_BUCKET.get(objectPath);
-// 		if (!object) {
-// 			console.error("Object not found in R2:", objectPath);
-// 			return new Response("R2 File Not Found", { status: 404 });
-// 		}
-//
-// 		const headers = new Headers();
-// 		headers.set("Content-Type", object.httpMetadata?.contentType || "application/octet-stream");
-// 		headers.set("Cache-Control", "public, max-age=2592000");
-//
-// 		const response = new Response(object.body, { headers });
-// 		ctx.waitUntil(caches.default.put(request, response.clone()));
-//
-// 		return response;
-// 	}
-// }
-
-
-
 export default {
 	async fetch(request, env, ctx) {
 		const url = new URL(request.url);
+		const objectPath = url.pathname.replace(/^\/+/, '');
 
-		// Get client IP
-		const ip = request.headers.get("CF-Connecting-IP");
-		const now = Date.now();
-		const key = `ratelimit:${ip}`;
+		// Base CORS headers
+		const corsHeaders = {
+			"Access-Control-Allow-Origin": "*",
+			"Access-Control-Allow-Methods": "GET, OPTIONS",
+			"Access-Control-Allow-Headers": "Range, Content-Type, Origin",
+			"Access-Control-Max-Age": "86400"
+		};
 
-		// Check last request time from KV
-		const lastRequest = await env.RATE_LIMIT_KV.get(key);
-		if (lastRequest && now - Number(lastRequest) < 5000) {
-			return new Response("Too many requests. Try again later.", { status: 429 });
+		// Handle CORS preflight
+		if (request.method === "OPTIONS") {
+			return new Response(null, {
+				status: 204,
+				headers: corsHeaders
+			});
 		}
 
-		// Update request time in KV with 10-second TTL
-		await env.RATE_LIMIT_KV.put(key, now.toString(), {
-			expirationTtl: 60, // auto-cleanup
-		});
+		// Handle range requests
+		const rangeHeader = request.headers.get("Range");
+		let options = {};
+		let start, end;
 
-		// === Your original Worker logic ===
+		if (rangeHeader) {
+			const match = rangeHeader.match(/bytes=(\d*)-(\d*)/);
+			if (match) {
+				start = match[1] ? parseInt(match[1], 10) : 0;
+				end = match[2] ? parseInt(match[2], 10) : undefined;
 
-		const objectPath = url.pathname.replace(/^\/+/, '').replace(/\/{2,}/g, '/');
-		console.log("Looking for objectPath:", objectPath);
+				options.range = end !== undefined
+					? { offset: start, length: end - start + 1 }
+					: { offset: start };
+			}
+		}
 
-		const object = await env.R2_BUCKET.get(objectPath);
+		// Fetch object from R2
+		const object = await env.R2_BUCKET.get(objectPath, options);
+
 		if (!object) {
-			console.error("Object not found in R2:", objectPath);
-			return new Response("R2 File Not Found", { status: 404 });
+			return new Response("Not found", {
+				status: 404,
+				headers: corsHeaders
+			});
 		}
 
-		const headers = new Headers();
-		headers.set("Content-Type", object.httpMetadata?.contentType || "application/octet-stream");
-		headers.set("Cache-Control", "public, max-age=2592000");
+		// Construct full response headers
+		const headers = new Headers(corsHeaders);
+		headers.set("Content-Type", object.httpMetadata?.contentType || "video/mp4");
+		headers.set("Accept-Ranges", "bytes");
+		headers.set("Cache-Control", "no-store");
 
-		const response = new Response(object.body, { headers });
-		ctx.waitUntil(caches.default.put(request, response.clone()));
+		if (object.range) {
+			// It's a partial content request (206)
+			const rangeEnd = object.range.end ?? (object.range.offset + object.range.length - 1);
+			headers.set("Content-Range", `bytes ${object.range.offset}-${rangeEnd}/${object.size}`);
+			headers.set("Content-Length", (rangeEnd - object.range.offset + 1).toString());
 
-		return response;
+			return new Response(object.body, {
+				status: 206,
+				headers
+			});
+		}
+
+		// Full content (200)
+		headers.set("Content-Length", object.size.toString());
+
+		return new Response(object.body, {
+			status: 200,
+			headers
+		});
 	}
-}
+};
